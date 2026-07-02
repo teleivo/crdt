@@ -16,47 +16,95 @@ import (
 )
 
 func TestPeers(t *testing.T) {
+	// TODO what is a nice test setup?
+	// series of events in with matching events out?
+	// TODO test naming/structure: this one is to show Alive -> Suspect -> Dead
+	synctest.Test(t, func(t *testing.T) {
+		// TODO should this be buffered in tests?
+		// TODO is it normal for a synctest to fail with deadlock if I have not lets say implemented
+		// the suspicion timeout that makes a node go from suspect to dead? or would there be a
+		// different more elegant failure? like in normal tests when an assertion says, expected
+		// dead but got none or so
+		events := make(chan Event, 100)
+		// WHY panic and all blocked when unbuffered
+		// events := make(chan Event)
+		// TODO why 2 seeds for PCG? and what is their impact?
+		suspicionTimeout := time.Second
+		p := newPeers(rand.New(rand.NewPCG(16, 0)), 1, suspicionTimeout, events)
+		// TODO what context should I use? I now use it so I can safely close the channel. not sure
+		// if I should add a close method on peers as it actually owns the channel
+		ctx, cancel := context.WithCancel(t.Context())
+
+		want := Event{Alive, 0, "A"}
+		p.process(ctx, want)
+
+		got := <-events
+		assert.EqualValues(t, got, want)
+
+		want = Event{Suspect, 0, "A"}
+		p.process(ctx, want)
+
+		got = <-events
+		assert.EqualValues(t, got, want)
+
+		time.Sleep(suspicionTimeout)
+
+		got = <-events
+		want = Event{Dead, 0, "A"}
+		assert.EqualValues(t, got, want)
+
+		cancel()
+		close(events) // TODO check swim.go Start() where I am debating how to close events
+
+		// TODO I want to make sure node A is not declared dead after all, is that a good way to do
+		// so? After the channel is closed I can drain the buffered channel and check we did not get
+		// any state changes
+		var col []Event
+		for e := range events {
+			col = append(col, e)
+		}
+		assert.Nil(t, col)
+	})
 	// TODO test naming/structure: this one is for refute
 	synctest.Test(t, func(t *testing.T) {
 		// Alive inc = i overrides
 		// Suspect inc = j, i > j
 		// Alive inc = j, i > j
 
-		// TODO should this be buffered in tests? or advance after each process by time.Sleep or so?
 		events := make(chan Event, 100)
-		// WHY panic and all blocked when unbuffered
-		// events := make(chan Event)
-		// TODO why 2 seeds for PCG? and what is their impact?
-		p := newPeers(rand.New(rand.NewPCG(16, 0)), 1, events)
-		// TODO what context should I use? I now use it so I can safely close the channel. not sure
-		// if I should add a close method on peers as it actually owns the channel
+		p := newPeers(rand.New(rand.NewPCG(16, 0)), 1, time.Second, events)
 		ctx, cancel := context.WithCancel(t.Context())
 
-		// TODO what is a nice test setup?
-		// series of events in with matching events out?
-		e := Event{Alive, 0, "A"}
-		p.process(ctx, e)
+		want := Event{Alive, 0, "A"}
+		p.process(ctx, want)
 
 		got := <-events
-		assert.EqualValues(t, got, e)
+		assert.EqualValues(t, got, want)
 
-		e = Event{Suspect, 0, "A"}
-		// e:=Event{Alive, 1, "A"}
-		p.process(ctx, e)
-
-		got = <-events
-		assert.EqualValues(t, got, e)
-
-		e = Event{Alive, 1, "A"}
-		p.process(ctx, e)
+		want = Event{Suspect, 0, "A"}
+		p.process(ctx, want)
 
 		got = <-events
-		assert.EqualValues(t, got, e)
+		assert.EqualValues(t, got, want)
+
+		time.Sleep(500 * time.Millisecond)
+
+		want = Event{Alive, 1, "A"}
+		p.process(ctx, want)
+
+		got = <-events
+		assert.EqualValues(t, got, want)
+
+		time.Sleep(500 * time.Millisecond)
 
 		cancel()
 		close(events)
 
-		// assert.EqualValues(t, got, []Event{e})
+		var col []Event
+		for e := range events {
+			col = append(col, e)
+		}
+		assert.Nil(t, col)
 	})
 }
 

@@ -42,7 +42,6 @@ type Member struct {
 
 	protocolPeriod      time.Duration
 	ackTimeout          time.Duration
-	suspicionTimeout    time.Duration
 	subgroupSize        int
 	disseminationFactor int
 	period              atomic.Uint64
@@ -196,10 +195,9 @@ func New(cfg Config) (*Member, error) {
 		seeds:               slices.Collect(maps.Keys(seeds)),
 		httpClient:          client,
 		resolve:             resolve,
-		peers:               newPeers(rng, cfg.SubgroupSize, events),
+		peers:               newPeers(rng, cfg.SubgroupSize, cfg.SuspicionTimeout, events),
 		protocolPeriod:      cfg.ProtocolPeriod,
 		ackTimeout:          cfg.AckTimeout,
-		suspicionTimeout:    cfg.SuspicionTimeout,
 		subgroupSize:        cfg.SubgroupSize,
 		disseminationFactor: disseminationFactor,
 		bootstrapRng:        bootstrapRng,
@@ -258,6 +256,8 @@ func (m *Member) Start(ctx context.Context) error {
 		return err
 	}
 	wg.Wait()
+	// TODO make a m.peers.stop() and call it here? even bother with closing the channel?
+	close(m.peers.events)
 	return nil
 }
 
@@ -665,27 +665,32 @@ func (p Peer) HTTPAddr() string {
 }
 
 type peers struct {
-	// TODO keep a map[string] to some struct with kind and incarnation number or just Event for
-	// simplicity for now?
-	// TODO how to test this ideally mostly in unit tests?
 	peers        []Peer
 	probeCursor  int
 	subgroupSize int
-	state        map[string]Event    // keyed by UDP addr
-	deadPeers    map[string]struct{} // keyed by UDP addr
-	events       chan<- Event
-	mu           sync.RWMutex
-	rng          *rand.Rand
+	state        map[string]peerState // keyed by UDP addr
+	// TODO do I still need this now that I have state?
+	deadPeers        map[string]struct{} // keyed by UDP addr
+	suspicionTimeout time.Duration
+	events           chan<- Event
+	mu               sync.RWMutex
+	rng              *rand.Rand
 }
 
-func newPeers(rng *rand.Rand, subgroupSize int, events chan<- Event) *peers {
+type peerState struct {
+	Event
+	suspicionTimer *time.Timer
+}
+
+func newPeers(rng *rand.Rand, subgroupSize int, suspicionTimeout time.Duration, events chan<- Event) *peers {
 	return &peers{
-		subgroupSize: subgroupSize,
-		peers:        make([]Peer, 0),
-		state:        make(map[string]Event),
-		deadPeers:    make(map[string]struct{}),
-		rng:          rng,
-		events:       events,
+		subgroupSize:     subgroupSize,
+		peers:            make([]Peer, 0),
+		state:            make(map[string]peerState),
+		deadPeers:        make(map[string]struct{}),
+		rng:              rng,
+		suspicionTimeout: suspicionTimeout,
+		events:           events,
 	}
 }
 
@@ -767,30 +772,55 @@ func (p *peers) asJoinBody(self string, appPort uint16) joinBody {
 func (p *peers) process(ctx context.Context, e Event) {
 	p.mu.Lock()
 	state, ok := p.state[e.Node]
-	if ok && state.Kind == e.Kind {
-		p.mu.Unlock()
-		return
+	var suspicionTimer *time.Timer
+	if ok {
+		switch e.Kind {
+		case Alive:
+			if e.Incarnation <= state.Incarnation { // old events are ignored
+				p.mu.Unlock()
+				return
+			}
+
+			if state.Kind == Suspect {
+				if !state.suspicionTimer.Stop() { // alive message came after suspicion timed out so node is considered dead
+					p.mu.Unlock()
+					return
+				}
+			}
+		case Suspect:
+			if e.Incarnation < state.Incarnation || (e.Incarnation == state.Incarnation && state.Kind == Suspect) { // old events are ignored
+				p.mu.Unlock()
+				return
+			}
+
+			if state.Kind == Suspect {
+				if !state.suspicionTimer.Stop() { // newer suspect message came after suspicion timed out so node is considered dead
+					p.mu.Unlock()
+					return
+				}
+			}
+			suspicionTimer = time.AfterFunc(p.suspicionTimeout, func() {
+				// TODO I find it elegant to use the same mechanism as an external message as this
+				// is also how this will then be disseminated but is there a danger? as the confirm
+				// messages in the paper override any alive/suspect messages
+				// or correct as
+				p.process(ctx, Event{Kind: Dead, Incarnation: e.Incarnation, Node: e.Node})
+			})
+		case Dead:
+			if state.Kind == Suspect {
+				state.suspicionTimer.Stop() // dead event overrides any previous state so we do not care if the dead event came from this nodes suspicion timer or sent as an event from another node
+			}
+			p.delete(e.Node)
+		}
 	}
-	p.state[e.Node] = e
+
+	// TODO what if we did not have any state for a node and do not get an alive event first?
+	p.state[e.Node] = peerState{Event: e, suspicionTimer: suspicionTimer}
 	p.mu.Unlock()
 
-	switch e.Kind {
-	case Alive:
-		select {
-		case <-ctx.Done():
-		case p.events <- e:
-		}
-	case Suspect:
-		select {
-		case <-ctx.Done():
-		case p.events <- e:
-		}
-	case Dead:
-		p.delete(e.Node)
-		select {
-		case <-ctx.Done():
-		case p.events <- e:
-		}
+	select {
+	case <-ctx.Done():
+	case p.events <- e:
 	}
 }
 
@@ -824,9 +854,9 @@ func (p *peers) join(self string, body joinBody) []Peer {
 	return added
 }
 
+// delete deletes peer from peers. Expects lock to be held.
 func (p *peers) delete(peer string) bool {
 	var deleted bool
-	p.mu.Lock()
 	p.peers = slices.DeleteFunc(p.peers, func(p Peer) bool {
 		if p.udpAddr == peer {
 			deleted = true
@@ -835,7 +865,6 @@ func (p *peers) delete(peer string) bool {
 		return false
 	})
 	p.deadPeers[peer] = struct{}{}
-	p.mu.Unlock()
 	return deleted
 }
 
